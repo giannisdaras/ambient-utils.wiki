@@ -77,9 +77,7 @@ for i in range(len(dataset)):
 It is further recommended to store a fixed noise for each sample in the dataset. The reasons for this will become clear in a bit. This can either be done by literally storing the noise array or by generating on the fly the noise based on a fixed per-image seed, such as the dataset index. The [`ambient_utils.dataset.Dataset`](https://github.com/giannisdaras/ambient-utils/blob/main/ambient_utils/dataset.py#L55) class already takes care of this functionality for you. But if you are working with a different `torch.utils.data.Dataset`, you have to implement this yourself.
 
 
-
-
-### 2. Use the AmbientSampler
+### 2. Use the `AmbientSampler`
 
 As mentioned, each sample can only be used for a subset of the diffusion times. This means that the standard way of first sampling a datapoint and then diffusion times no longer works, as we may get inadmissible pairs. Instead, we need to change the order: first sample a noise level $\sigma_t$, and then select from the pool of samples that can be used in that time, i.e. choose a sample for which $\sigma_{min} < \sigma_t$ or $\sigma_{max} > \sigma_t$. To make this easier, we have provided the class [`AmbientSampler`](https://github.com/giannisdaras/ambient-utils/blob/main/ambient_utils/dataset.py#L245) that takes care of this for you. 
 
@@ -103,32 +101,56 @@ dataloader = torch.utils.data.DataLoader(dataset=dataset, sampler=sampler, batch
 print("Dataloader created.")
 ```
 
-### 3. Corrupt data to time t
+### 3. Diffuse your data
 
-Typically, there is some forward process that corrupts our images to timestep $t$. The easiest forward process is the Variance Exploding (VE) one, which simply adds noise of variance $\sigma^2_t$ to the image. For example, in a typical pipeline you would corrupt images by doing something like:
+Typically, there is some forward process that noises our images to timestep $t$ and then there is a network that tries to do the denoising. The easiest forward process is the Variance Exploding (VE) one, which simply adds noise of variance $\sigma^2_t$ to the image. For example, in a typical pipeline, you would noise images by doing something like:
 
-### 3. Changing the diffusion loss to the ambient loss
-
-To utilise the noisy image $x_{t_n}$ we must change the diffusion loss to be able to use it. This involves two steps: first, starting from our clean $x$ prediction using a neural network, we use Tweedie's formula to obtain a prediction of $x_{t_n}$. Second, compute the loss wrt our known $x_{t_n}$, multiplying by an additional factor to balance the loss scale across noise levels. 
-
+```python
+# add noise to the image to the noise level that we want to do the training for.
+image_t = image + torch.randn_like(image) * sigma_t[:, None, None, None] 
 ```
-# Changing the loss
-def ambient_loss(net, x_tn, sigma_tn, sigma_t):
-    # Add noise to level sigma_t
-    noise_tn_to_t = randn_like(x_tn) * (sigma_t^2 - sigma_tn^2)^(1/2)
-    x_t = x_tn + noise_tn_to_t
 
-    # Predict x
-    x_hat = net(x_t)
+In our framework, we perform this corruption in two steps: first, we corrupt the original images at a noise level $t_n$, and then we further corrupt them to bring them to noise level $t$. If you want to understand why this is necessary, I recommend you read (any) of these papers:
+[Ambient Omni](https://arxiv.org/abs/2506.10038),[Does generation require memorization?](https://arxiv.org/abs/2502.21278).
 
-    # Predict x_tn using Tweedie's and x_hat
-    x_tn_hat = (1 - sigma_tn^2 / sigma_t^2) * x_hat + (sigma_tn^2 / sigma_t^2) * x_t
-    
-    # Compute ambient weight factor (loss scale balancing across times)
-    ambient_factor = sigma_t^4 / (sigma_t^2 - sigma_tn^2)^2
+The TLDR is that we can't trust the original image, but we can trust a noisy version of it at some noise level $t_n$. In some sense, we replace the potentially "bad" original image with a noisy version of it that we treat as a clean image + noise. Different images have different noise levels that they can be trusted at, as determined by `dataset.annotations`.
 
-    # Compute loss
-    loss = diffusion_weight * ambient_factor * (x_tn_hat - x_tn)^2
+In any case, you can easily do this corruption by using the following code:
+
+```python
+sigma_tn = torch.tensor([sampler.sampled_sigmas[i.item()]['sigma_min'] for i in batch['idx']])
+sigma_t = torch.tensor([sampler.sampled_sigmas[i.item()]['sigma'] for i in batch['idx']])
+sigma_tn = torch.where(sigma_tn > sigma_t, torch.zeros_like(sigma_tn), sigma_tn) # make sure we ground truth version we have for the sample is at less noise.
+image_tn = batch['image'] + batch.get('noise', torch.zeros_like(batch['image'])) * sigma_tn[:, None, None, None] # corrupt the image to the noise level that we can trust them.
+image_t = image_tn + torch.randn_like(batch['image']) * torch.sqrt(sigma_t[:, None, None, None] ** 2 - sigma_tn[:, None, None, None] ** 2) # add noise to the image to the noise level that we want to do the training for.
+```
+
+
+
+### 4. Changing the diffusion loss to the ambient loss
+
+The final (optional) step is to change the loss. You can skip this step without sacrificing much performance. However, if you really want to get the most of our framework, you are advised to change the loss function. 
+
+Roughly speaking, the change of the loss is needed because if your datapoint is low-quality, you shouldn't use it as a target for your denoising objective. Instead, it is better to use the "noisy version" of your datapoint, `image_tn`, as your target and cleverly manipulate the loss function so that you get the same minimizer as you would get by observing the high-quality point that is not available.
+
+If you want to understand more about this idea, read the work [Consistent Diffusion Meets Tweedie](https://arxiv.org/abs/2404.10177) or the [Ambient Omni](https://arxiv.org/abs/2506.10038) paper. If you are coming from the Computational Imaging community, this might remind you of [Noisier2Noise](https://arxiv.org/abs/1910.11908) (for good reasons).
+
+
+
+```python
+image_pred = dummy_network_fn(image_t, sigma_t)        
+# bring this to the trust level
+image_tn_pred = ambient.from_x0_pred_to_xnature_pred_ve_to_ve(image_pred, image_t, sigma_t, sigma_tn)
+
+
+# this weighting is from the EDM paper.
+sigma_data = 0.5
+edm_weight = (sigma_data ** 2 + sigma_t ** 2) / (sigma_t ** 2 * sigma_data ** 2)
+# this weighting is due to the change of the loss.
+ambient_factor = sigma_t ** 4 / ((sigma_t ** 2 - sigma_tn ** 2) ** 2)
+ambient_weight = edm_weight * ambient_factor
+# loss computation
+loss = ambient_weight[:, None, None, None] * ((image_tn_pred - image_tn) ** 2)
 ```
 
 
