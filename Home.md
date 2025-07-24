@@ -18,7 +18,7 @@ Beyond the functionality directly related to training diffusion models with corr
 
 ## How is this repository structured?
 
-* `datasets`: provides the `AmbientDataloader`, a wrapper around `torch.utils.data.Dataloader` that allows for sampling different datapoints differently according to the strength of the corruption. Further, it provides several utilities for working with disk-based datasets and WebDatasets.
+* `datasets`: provides the `AmbientSampler`, a `torch.utils.data.Sampler` that allows for sampling different datapoints differently according to the strength of the corruption. This module also provides several utilities for working with ImageFolder datasets and WebDatasets.
 * `classifier`: related to the [Ambient Diffusion Omni](https://arxiv.org/abs/2506.10038) work. Useful for parallel predictions and annotations using a pre-trained noise-dependent classifier.
 * `diffusers`: provides useful functions for interoperability with the diffusers library. Used in the [Consistent Diffusion Meets Tweedie](https://arxiv.org/abs/2404.10177) work. Not under active development, please raise an issue if something is broken.
 * `dist`: provides several functions for distributed training. 
@@ -31,11 +31,11 @@ Beyond the functionality directly related to training diffusion models with corr
 
 ## What's a good place to start?
 
-If you are not familiar with the Ambient Diffusion family of papers, probably the best place to start is our [Ambient Diffusion Omni](https://arxiv.org/abs/2506.10038) work as it contains the most polished versions of the ideas that we developed over the years.
+If you are not familiar with the Ambient Diffusion family of papers, probably the best place to start is our [Ambient Diffusion Omni](https://arxiv.org/abs/2506.10038) work, as it contains the most polished versions of the ideas that we developed over the years.
 
 If you are too lazy to do so, you can check out [this blogpost](https://giannisdaras.github.io/publication/ambient_omni) instead. 
 
-If you are too lazy to do that also, here is a TLDR.
+If you are too lazy to do that, here is a TLDR.
 
 > In diffusion modeling, the goal is to train denoisers for different noise levels. High-quality points are very useful as they help you learn denoisers for all noise levels. Lower quality / synthetic / out-of-distribution data are still useful, but they can only help you learn a subset of the denoisers. 
 
@@ -50,25 +50,62 @@ Give or take, you will need to do 3 things.
 ### 1. Prepare your data
 
 As mentioned before, each sample in your data will only help you learn for a subset of the diffusion times. Typically, a sample can be used only under high noise (typically a low-quality sample) or under very low noise (typically high-quality but out-of-distribution sample). 
-We use `sigma_min` and `sigma_max` to indicate the allowed times. In particular, a sample can be used for all times t: $\sigma_t > \sigma_{\mathrm{min}} \ \vee \sigma_t < \sigma_{\mathrm{max}}$. You need to modify your existing `torch.utils.data.Dataset` to expose these two arguments. These parameters can be exposed per sample using heuristics or domain knowledge. If you want a more principled way for selecting this per sample, see the [Ambient Omni paper](https://arxiv.org/abs/2506.10038).
+We use `sigma_min` and `sigma_max` to indicate the allowed times. In particular, a sample can be used for all times t: $\sigma_t > \sigma_{\mathrm{min}} \ \vee \sigma_t < \sigma_{\mathrm{max}}$. These parameters can be exposed per sample using heuristics or domain knowledge. If you want a more principled way for selecting this per sample, see the [Ambient Omni paper](https://arxiv.org/abs/2506.10038).
 
-It is further recommended to store a fixed noise for each sample in the dataset. The reasons for this will become clear in a bit. This can either be done by literally storing the noise array or by generating on the fly the noise based on a fixed per-image seed, such as the dataset index.
+You need to modify your existing `torch.utils.data.Dataset` to expose these two arguments. Our code expects the `dataset.annotations` property to be set. This should be a dictionary that maps the dataset index (integer) to a tuple (sigma_min, sigma_max). If this dictionary is not set, our code assumes that all samples can be used at any diffusion time (default behavior in other codebases).
 
-**Recap**: After all these steps are done, samples from your dataset should look something like this:
+Here is some dummy code for setting the annotations:
 
 ```python
-x = sample['x'] # the actual datapoint
-sigma_min = sample['sigma_min']
-sigma_max = sample['sigma_max']
-noise = sample['noise'] # alternatively, use: randn_like(x, seed=sample['index'])
+for i in range(len(dataset)):
+    # We select sigma_min and sigma_max. Image is used if sigma_t > sigma_min or sigma_t < sigma_max.
+    # Typically, you want to do this based on some measure of quality.
+    # For this example, let's just do it randomly.
+    sigma_min = np.random.uniform(0.0, 4.0)
+    sigma_max = np.random.uniform(0.0, 0.2)
+
+    # also, let's make sure we have at least one fully clean image.
+    if i == 0:
+        sigma_min = 0.0
+        sigma_max = math.inf
+
+    sample_annotation = (sigma_min, sigma_max)
+
+    dataset.annotations[i] = sample_annotation
 ```
 
-
-### 2. Change the order of your sampler
-
-As mentioned, each sample can only be used for a subset of the diffusion times. This means that the standard way of first sampling a datapoint and then diffusion times no longer works, as we may get inadmissible pairs. Instead, we need to change the order: first sample a noise level $\sigma_t$, and then select from the pool of samples that can be used in that time, i.e. choose a sample for which $\sigma_{min} < \sigma_t$ or $\sigma_{max} > \sigma_t$. 
+It is further recommended to store a fixed noise for each sample in the dataset. The reasons for this will become clear in a bit. This can either be done by literally storing the noise array or by generating on the fly the noise based on a fixed per-image seed, such as the dataset index. The [`ambient_utils.dataset.Dataset`](https://github.com/giannisdaras/ambient-utils/blob/main/ambient_utils/dataset.py#L55) class already takes care of this functionality for you. But if you are working with a different `torch.utils.data.Dataset`, you have to implement this yourself.
 
 
+
+
+### 2. Use the AmbientSampler
+
+As mentioned, each sample can only be used for a subset of the diffusion times. This means that the standard way of first sampling a datapoint and then diffusion times no longer works, as we may get inadmissible pairs. Instead, we need to change the order: first sample a noise level $\sigma_t$, and then select from the pool of samples that can be used in that time, i.e. choose a sample for which $\sigma_{min} < \sigma_t$ or $\sigma_{max} > \sigma_t$. To make this easier, we have provided the class [`AmbientSampler`](https://github.com/giannisdaras/ambient-utils/blob/main/ambient_utils/dataset.py#L245) that takes care of this for you. 
+
+Here is a very easy example on how to use this: 
+
+```python
+def scheduler_fn():
+    """Return a random sigma value for the diffusion process."""
+    rnd_normal = np.random.normal(0, 1)
+    sigma = np.exp(rnd_normal * 1.2 - 1.2) # schedule from EDM paper for the VE SDE.
+    return sigma
+
+sampler = ambient.AmbientSampler(
+    dataset,
+    scheduler_fn,
+    shuffle=True,
+    infinite=False,  # if you set this to True, the sampler will loop over the dataset indefinitely
+)
+
+dataloader = torch.utils.data.DataLoader(dataset=dataset, sampler=sampler, batch_size=16)
+print("Dataloader created.")
+```
+
+### 3. Corrupt data to time t
+
+Typically, there is some forward process that corrupts our images to timestep $t$. The easiest forward process is the Variance Exploding (VE) one, which simply adds noise of variance $\sigma^2_t$ to the image. For example, in a typical pipeline you would corrupt images by doing something like:
 
 ### 3. Changing the diffusion loss to the ambient loss
 
